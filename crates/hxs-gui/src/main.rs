@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use eframe::egui;
 use hxs_core::backup;
 use hxs_core::catalog::{self, Catalog, Model, NameStyle, Param, ParamKind, ROLE_CAPTURE_SLOT};
+use hxs_core::demo;
 use hxs_core::device::{DeviceHandle, Event, Options, Pending, Snapshot, snapshot_number};
 use hxs_core::globals::Globals;
 use hxs_core::nam;
@@ -31,17 +32,32 @@ const LOG_LINES: usize = 500;
 const IR_SLOTS: u64 = 128;
 const TOOL: &str = concat!("hxtra-editor ", env!("CARGO_PKG_VERSION"));
 
+/// What the editor talks to: the unit on USB, or the demo unit (`--demo`).
+#[derive(Clone, Copy, PartialEq)]
+enum Unit {
+    Usb,
+    Demo,
+}
+
 fn main() -> eframe::Result<()> {
+    let unit = match std::env::args().skip(1).any(|a| a == "--demo") {
+        true => Unit::Demo,
+        false => Unit::Usb,
+    };
+    let title = match unit {
+        Unit::Usb => "hxtra-editor",
+        Unit::Demo => "hxtra-editor (demo)",
+    };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 840.0]).with_min_inner_size([900.0, 560.0]).with_title("hxtra-editor").with_decorations(false),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 840.0]).with_min_inner_size([900.0, 560.0]).with_title(title).with_decorations(false),
         ..Default::default()
     };
     eframe::run_native(
         "hxtra-editor",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
-            Ok(Box::new(App::new()))
+            Ok(Box::new(App::new(unit)))
         }),
     )
 }
@@ -160,6 +176,7 @@ fn read_bank_b_names(s: &mut stomp::Stomp, setlist: u64, slot: usize) -> hxs_cor
 }
 
 struct App {
+    unit: Unit,
     handle: DeviceHandle,
     events: Receiver<Event>,
     connecting: Option<Pending<Snapshot>>,
@@ -210,9 +227,16 @@ struct App {
 }
 
 impl App {
-    fn new() -> Self {
-        let (handle, events) = DeviceHandle::usb(TIMEOUT, Options { midi_channel: 0 });
+    fn new(unit: Unit) -> Self {
+        let (handle, events) = match unit {
+            Unit::Usb => DeviceHandle::usb(TIMEOUT, Options { midi_channel: 0 }),
+            Unit::Demo => {
+                let sim = demo::unit();
+                DeviceHandle::spawn(move || stomp::Stomp::over(sim.link(), TIMEOUT), Options { midi_channel: 0 })
+            }
+        };
         let mut app = Self {
+            unit,
             handle,
             events,
             connecting: None,
@@ -261,7 +285,10 @@ impl App {
             footswitch_colors: [0; FOOTSWITCHES as usize],
             ed: editor::EditorState::default(),
         };
-        app.load_catalog(None);
+        match unit {
+            Unit::Usb => app.load_catalog(None),
+            Unit::Demo => app.load_demo_catalog(),
+        }
         app
     }
 
@@ -290,6 +317,20 @@ impl App {
             Err(e) => {
                 self.catalog = None;
                 self.catalog_note = format!("catalog not loaded: {e}");
+            }
+        }
+    }
+
+    fn load_demo_catalog(&mut self) {
+        match demo::catalog() {
+            Ok(c) => {
+                self.catalog_note = format!("demo catalog: {} invented models", c.models.len());
+                self.catalog = Some(c);
+                self.catalog_ignored = false;
+            }
+            Err(e) => {
+                self.catalog = None;
+                self.catalog_note = format!("demo catalog not loaded: {e}");
             }
         }
     }
@@ -516,6 +557,10 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            if self.unit == Unit::Demo {
+                ui.label(egui::RichText::new("demo unit").strong()).on_hover_text("A simulated unit with invented presets: nothing reaches a pedal");
+                ui.separator();
+            }
             match (&self.device, &self.connecting) {
                 (Some(_), _) => {
                     if ui.button("Disconnect").clicked() {

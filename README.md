@@ -37,6 +37,11 @@ name), snapshots 1–6, save, backup, restore with a comparison first, writing o
 IRs, the catalog and the global settings. Every write to the unit asks for a confirmation box
 or is an explicit edit.
 
+`hxtra-editor --demo` connects to a simulated unit instead (`hxs-core/src/demo.rs`): invented
+presets, IRs and favorites, named by a catalog of invented models, with no pedal or firmware
+data involved. It keeps parameter, on/off, preset load and save edits in memory and refuses the
+rest; snapshots, which the editor recalls over MIDI, do not change in it.
+
 ### Model catalog
 
 Model and parameter names come from `hxs-catalog.json`, extracted from your own

@@ -16,20 +16,20 @@ const MAP_OFFSET: usize = MAGIC.len() + TOC_HEADER.len() + TOC_LEN;
 
 pub const SECTION_META: u64 = 7;
 pub const SECTION_BLOCKS: u64 = 0;
-const BLOCK_GRID_KEY: u64 = 22;
-const BLOCK_TYPE_KEY: u64 = 19;
-const BLOCK_TYPE_PROCESSING: u64 = 6;
-const BLOCK_BODY_KEY: u64 = 20;
+pub(crate) const BLOCK_GRID_KEY: u64 = 22;
+pub(crate) const BLOCK_TYPE_KEY: u64 = 19;
+pub(crate) const BLOCK_TYPE_PROCESSING: u64 = 6;
+pub(crate) const BLOCK_BODY_KEY: u64 = 20;
 pub const SECTION_BANK_B: u64 = 0x64;
 pub const BANK_B_MAGIC: &[u8] = b"HX6B";
 
-mod meta_key {
+pub(crate) mod meta_key {
     pub const VERSION: u64 = 0x23;
     pub const PRODUCT: u64 = 0x24;
     pub const BUILD: u64 = 0x25;
 }
 
-mod block_key {
+pub(crate) mod block_key {
     pub const KIND: u64 = 9;
     pub const ENABLED: u64 = 10;
     pub const VALUES: u64 = 11;
@@ -310,21 +310,20 @@ impl PresetFile {
     }
 }
 
+/// A preset file holding `sections` in their order, with a zeroed table of offsets.
+pub(crate) fn encode(sections: &[(u64, Value)]) -> Vec<u8> {
+    let mut out = [MAGIC, TOC_HEADER, &[0; TOC_LEN]].concat();
+    rmp::encode::write_map_len(&mut out, sections.len() as u32).expect("writing to a Vec cannot fail");
+    for (k, v) in sections {
+        out.extend(msg::encode_value(&Value::from(*k)));
+        out.extend(msg::encode_value(v));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn file(sections: &[(u64, Value)]) -> Vec<u8> {
-        let mut out = MAGIC.to_vec();
-        out.extend_from_slice(TOC_HEADER);
-        out.extend_from_slice(&[0; TOC_LEN]);
-        out.push(0x80 | sections.len() as u8);
-        for (k, v) in sections {
-            out.extend(msg::encode_value(&Value::from(*k)));
-            out.extend(msg::encode_value(v));
-        }
-        out
-    }
 
     fn meta() -> Value {
         msg::int_map(&[
@@ -337,7 +336,7 @@ mod tests {
     #[test]
     fn finds_bank_b_and_meta() {
         let bank = [BANK_B_MAGIC, &[1, 0, 0, 0], &[7; 16]].concat();
-        let p = PresetFile::parse(file(&[(7, meta()), (0, Value::Nil), (0x64, Value::Binary(bank.clone()))])).unwrap();
+        let p = PresetFile::parse(encode(&[(7, meta()), (0, Value::Nil), (0x64, Value::Binary(bank.clone()))])).unwrap();
         assert_eq!(p.sections().len(), 3);
         assert_eq!(p.bank_b(), Some(bank));
         let m = p.device_meta().unwrap();
@@ -358,7 +357,7 @@ mod tests {
         let reverb = block_cell(636, false, 2, vec![Value::F32(1.5), Value::F32(0.03), Value::from(true)]);
         let comp = block_cell(124, true, 2, vec![Value::F32(-27.5), Value::from(0)]);
         let grid = msg::int_map(&[(22, Value::Array(vec![empty.clone(), comp, empty, reverb]))]);
-        let p = PresetFile::parse(file(&[(7, meta()), (0, grid)])).unwrap();
+        let p = PresetFile::parse(encode(&[(7, meta()), (0, grid)])).unwrap();
         let blocks = p.blocks().unwrap();
         assert_eq!(p.occupied_positions(), vec![1, 3]);
         assert_eq!((blocks[0].position, blocks[0].preset_id, blocks[0].enabled, blocks[0].params.len()), (1, 124, true, 2));
@@ -381,7 +380,7 @@ mod tests {
         let bypass = msg::int_map(&[(10, Value::from(0)), (11, msg::int_map(&[(0, Value::from(1)), (5, Value::from("Simple Delay\0")), (8, Value::from(15))])), (14, Value::from("fefewfewfew\0")), (16, Value::from(5))]);
         let param = msg::int_map(&[(10, Value::from(7)), (11, msg::int_map(&[(0, Value::from(2)), (5, Value::from("Treble\0")), (8, Value::from(4)), (9, msg::int_map(&[(29, Value::from(3))]))])), (14, Value::from("fefewfewfew\0")), (16, Value::from(5))]);
         let fs = msg::int_map(&[(7, Value::from(0)), (8, Value::Array(vec![Value::Nil, Value::Array(vec![param, bypass]), Value::Nil, Value::Nil, Value::Nil]))]);
-        let p = PresetFile::parse(file(&[(7, meta()), (0, msg::int_map(&[(22, Value::Array(cells))])), (3, fs)])).unwrap();
+        let p = PresetFile::parse(encode(&[(7, meta()), (0, msg::int_map(&[(22, Value::Array(cells))])), (3, fs)])).unwrap();
         let r = p.routing();
         assert_eq!((r.input.len(), r.output.len()), (3, 2));
         assert_eq!(r.split, Some(Junction { model: 257, position: 5, active: true, params: vec![Value::F32(0.36), Value::F32(0.65), Value::from(false)] }));
@@ -400,20 +399,20 @@ mod tests {
     fn a_block_claiming_more_parameters_than_values_is_an_error() {
         let bad = block_cell(124, true, 3, vec![Value::F32(-27.5)]);
         let grid = msg::int_map(&[(22, Value::Array(vec![bad]))]);
-        let p = PresetFile::parse(file(&[(7, meta()), (0, grid)])).unwrap();
+        let p = PresetFile::parse(encode(&[(7, meta()), (0, grid)])).unwrap();
         assert!(matches!(p.blocks(), Err(Error::Preset(_))));
     }
 
     #[test]
     fn stock_preset_has_no_bank_b() {
-        let p = PresetFile::parse(file(&[(7, meta()), (10, Value::Nil)])).unwrap();
+        let p = PresetFile::parse(encode(&[(7, meta()), (10, Value::Nil)])).unwrap();
         assert!(!p.has_bank_b());
     }
 
     #[test]
     fn rejects_other_data() {
         assert!(PresetFile::parse(b"RIFF....".to_vec()).is_err());
-        let mut f = file(&[(7, meta())]);
+        let mut f = encode(&[(7, meta())]);
         f.truncate(f.len() - 3);
         assert!(PresetFile::parse(f).is_err());
     }

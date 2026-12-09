@@ -9,7 +9,7 @@ use rmpv::Value;
 
 use crate::msg;
 
-mod kind {
+pub(crate) mod kind {
     pub const LIBRARIAN_COMPLETION: u64 = 1;
     pub const PRESET_LOADED: u64 = 4;
     pub const PRESET_SAVED: u64 = 5;
@@ -27,7 +27,7 @@ mod kind {
     pub const FAVORITE_DELETED: u64 = 0x3b;
 }
 
-mod key {
+pub(crate) mod key {
     pub const KIND: u64 = 0x69;
     pub const PAYLOAD: u64 = 0x6a;
     pub const SETTING_ID: u64 = 0x76;
