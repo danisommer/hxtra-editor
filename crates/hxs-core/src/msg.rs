@@ -82,8 +82,8 @@ pub fn decode_reply(cmd: u8, body: &[u8]) -> Result<Reply> {
     })
 }
 
-const NOTE_KIND: u64 = 0x69;
-const NOTE_BODY: u64 = 0x6a;
+pub(crate) const NOTE_KIND: u64 = 0x69;
+pub(crate) const NOTE_BODY: u64 = 0x6a;
 
 /// The notification kind that carries the final reply of a pending request,
 /// by service: librarian (2) completions come as kind 1, editor (6) ones as

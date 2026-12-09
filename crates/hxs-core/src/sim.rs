@@ -27,6 +27,8 @@ const UNHANDLED_CODE: i64 = -1;
 pub enum SimReply {
     /// Status 0 with this result.
     Done(Value),
+    /// Status 0 with this result, then these notifications on the notify channel.
+    DoneThen(Value, Vec<Value>),
     /// Status 1, then this result as a completion notification.
     Pending(Value),
     /// This status, with `{0x6f: code}` as the result.
@@ -212,10 +214,11 @@ impl State {
             Some(handler) => handler(&params),
             None => SimReply::Refuse { status: UNHANDLED_STATUS, code: UNHANDLED_CODE },
         };
-        let (status, result, completion) = match reply {
-            SimReply::Done(v) => (msg::STATUS_OK, v, None),
-            SimReply::Pending(v) => (msg::STATUS_PENDING, Value::Nil, Some(v)),
-            SimReply::Refuse { status, code } => (status, int_map(&[(key::ERROR, Value::from(code))]), None),
+        let (status, result, completion, notes) = match reply {
+            SimReply::Done(v) => (msg::STATUS_OK, v, None, Vec::new()),
+            SimReply::DoneThen(v, notes) => (msg::STATUS_OK, v, None, notes),
+            SimReply::Pending(v) => (msg::STATUS_PENDING, Value::Nil, Some(v), Vec::new()),
+            SimReply::Refuse { status, code } => (status, int_map(&[(key::ERROR, Value::from(code))]), None, Vec::new()),
         };
         let rep = int_map(&[(key::SEQ, Value::from(seq)), (key::STATUS, Value::from(status)), (key::RESULT, result)]);
         self.send_message(host, service, &msg::encode_value(&rep));
@@ -225,6 +228,11 @@ impl State {
                 (0x6a, int_map(&[(key::SEQ, Value::from(seq)), (key::STATUS, Value::from(msg::STATUS_OK)), (key::RESULT, result)])),
             ]);
             if let Some(nhost) = self.streams.iter().find(|s| s.service == Some(NOTIFY_SERVICE)).map(|s| s.host) {
+                self.send_message(nhost, NOTIFY_SERVICE, &msg::encode_value(&note));
+            }
+        }
+        if let Some(nhost) = self.streams.iter().find(|s| s.service == Some(NOTIFY_SERVICE)).map(|s| s.host) {
+            for note in notes {
                 self.send_message(nhost, NOTIFY_SERVICE, &msg::encode_value(&note));
             }
         }

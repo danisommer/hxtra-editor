@@ -24,7 +24,7 @@ const PRESET_LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 const NOTE_PRESET_LOADED: u64 = 4;
 const NOTE_PAYLOAD: u64 = 0x6a;
 
-mod editor_cmd {
+pub(crate) mod editor_cmd {
     pub const LOAD_PRESET: u8 = 0x14;
     pub const EDIT_BUFFER: u8 = 0x16;
     pub const CURRENT_PRESET: u8 = 0x17;
@@ -101,7 +101,7 @@ pub fn setlist_blob(order: &[PresetEntry]) -> Vec<u8> {
     out
 }
 
-mod librarian_cmd {
+pub(crate) mod librarian_cmd {
     pub const SETLISTS: u8 = 0x00;
     pub const PRESET_LIST: u8 = 0x01;
     pub const SETLIST_WRITE: u8 = 0x02;
@@ -120,7 +120,7 @@ mod librarian_cmd {
     pub const BATCH_BEGIN: u8 = 0xff;
 }
 
-mod key {
+pub(crate) mod key {
     pub const SETLIST: u64 = 0x6b;
     pub const PRESET: u64 = 0x6c;
     pub const NAME: u64 = 0x6d;
@@ -150,7 +150,7 @@ mod key {
 }
 
 /// The value HX Edit sends in key 0x65 of librarian requests.
-const LIBRARIAN_FORMAT: u64 = 2;
+pub(crate) const LIBRARIAN_FORMAT: u64 = 2;
 
 #[derive(Debug, Clone)]
 pub struct CurrentPreset {

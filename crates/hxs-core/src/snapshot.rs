@@ -23,7 +23,7 @@ const NAME_AT: usize = 0x255;
 const NAME_LEN: usize = 11;
 const UNUSED_CONTROLLER: u8 = 0x40;
 
-mod key {
+pub(crate) mod key {
     pub const LIST: u64 = 10;
     pub const VALID: u64 = 0;
     pub const CONTROLLERS: u64 = 2;
