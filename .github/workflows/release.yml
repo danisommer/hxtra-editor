@@ -1,0 +1,178 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: -C target-feature=+crt-static
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Check that the tag matches Cargo.toml
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ("v$version" -ne '${{ github.ref_name }}') {
+            throw "Tag ${{ github.ref_name }} does not match version $version in Cargo.toml"
+          }
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        env:
+          HXTRA_REQUIRE_RESOURCES: "1"
+        run: cargo build --release --locked
+
+      - name: Check that the executables only need Windows DLLs
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $dumpbin = & $vswhere -latest -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          foreach ($exe in 'target\release\hxtra-editor.exe', 'target\release\hxs.exe') {
+            $foreign = & $dumpbin /nologo /dependents $exe | Where-Object { $_ -match '^\s+(vcruntime|msvcp)\S*\.dll' }
+            if ($foreign) { throw "$exe needs $($foreign.Trim() -join ', ')" }
+          }
+
+      - name: Collect the executables
+        run: |
+          New-Item -ItemType Directory bin | Out-Null
+          Copy-Item target\release\hxtra-editor.exe, target\release\hxs.exe bin
+
+      - name: Upload the executables to be signed
+        id: unsigned
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned
+          path: bin
+
+      - name: Sign with SignPath
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: bin
+
+      - name: Build the installer
+        run: |
+          $version = '${{ github.ref_name }}'.TrimStart('v')
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe' }
+          & $iscc /Q "/DAppVersion=$version" "/DBinDir=bin" installer.iss
+          if ($LASTEXITCODE -ne 0) { throw 'the installer did not build' }
+
+      - name: Upload the installer to be signed
+        id: unsigned-installer
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-installer
+          path: target/release/hxtra-editor-Setup.exe
+
+      - name: Sign the installer with SignPath
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.unsigned-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: target/release
+
+      - name: Package
+        run: |
+          $tag = '${{ github.ref_name }}'
+          $repository = '${{ github.repository }}'
+          $owner = '${{ github.repository_owner }}'
+          $version = $tag.TrimStart('v')
+          $description = 'Editor for the Line 6 HX Stomp running the HXtra firmware'
+          $setup = 'hxtra-editor-Setup.exe'
+          $zip = 'hxtra-editor-windows-x64.zip'
+          New-Item -ItemType Directory dist\winget | Out-Null
+          Copy-Item target\release\$setup dist
+          Compress-Archive -Path bin\hxtra-editor.exe, bin\hxs.exe, LICENSE -DestinationPath dist\$zip
+          $hashes = @{}
+          foreach ($file in $setup, $zip) {
+            $hashes[$file] = (Get-FileHash dist\$file -Algorithm SHA256).Hash.ToLower()
+            "$($hashes[$file])  $file" | Out-File "dist\$file.sha256" -Encoding ascii -NoNewline
+          }
+          [ordered]@{
+            version     = $version
+            description = $description
+            homepage    = "https://github.com/$repository"
+            license     = 'GPL-3.0-or-later'
+            url         = "https://github.com/$repository/releases/download/$tag/$zip"
+            hash        = $hashes[$zip]
+            bin         = @('hxs.exe', 'hxtra-editor.exe')
+            shortcuts   = @(, @('hxtra-editor.exe', 'hxtra-editor'))
+          } | ConvertTo-Json -Depth 4 | Out-File dist\hxtra-editor.json -Encoding utf8NoBOM
+          $id = "$owner.hxtra-editor"
+          @"
+          PackageIdentifier: $id
+          PackageVersion: $version
+          DefaultLocale: en-US
+          ManifestType: version
+          ManifestVersion: 1.6.0
+          "@ | Out-File "dist\winget\$id.yaml" -Encoding utf8NoBOM
+          @"
+          PackageIdentifier: $id
+          PackageVersion: $version
+          InstallerType: inno
+          Scope: user
+          Installers:
+          - Architecture: x64
+            InstallerUrl: https://github.com/$repository/releases/download/$tag/$setup
+            InstallerSha256: $($hashes[$setup].ToUpper())
+          ManifestType: installer
+          ManifestVersion: 1.6.0
+          "@ | Out-File "dist\winget\$id.installer.yaml" -Encoding utf8NoBOM
+          @"
+          PackageIdentifier: $id
+          PackageVersion: $version
+          PackageLocale: en-US
+          Publisher: $owner
+          PublisherUrl: https://github.com/$owner
+          PackageName: hxtra-editor
+          PackageUrl: https://github.com/$repository
+          License: GPL-3.0-or-later
+          LicenseUrl: https://github.com/$repository/blob/$tag/LICENSE
+          ShortDescription: $description
+          ManifestType: defaultLocale
+          ManifestVersion: 1.6.0
+          "@ | Out-File "dist\winget\$id.locale.en-US.yaml" -Encoding utf8NoBOM
+          Compress-Archive -Path dist\winget\* -DestinationPath dist\winget-manifest.zip
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ github.ref_name }}'
+          $files = 'dist\hxtra-editor-Setup.exe', 'dist\hxtra-editor-Setup.exe.sha256', 'dist\hxtra-editor-windows-x64.zip', 'dist\hxtra-editor-windows-x64.zip.sha256', 'dist\hxtra-editor.json', 'dist\winget-manifest.zip'
+          gh release view $tag --json tagName 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $files --clobber
+          } else {
+            gh release create $tag $files --title $tag --generate-notes
+          }

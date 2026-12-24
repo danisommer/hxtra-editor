@@ -12,7 +12,32 @@ from your own firmware file and never committed.
 
 ## Status
 
-Early, command line only, Windows tested (HX Stomp, HXtra v1.2.1 on stock 3.80.0).
+Early, Windows tested (HX Stomp, HXtra v1.2.1 on stock 3.80.0). **Back up the unit before writing
+to it** (`hxs backup <dir>`): a preset write has once left a slot reading as empty, and the unit
+has stayed on "Transferring Data" until it was power cycled. Neither cause is known yet.
+
+## Download
+
+Prebuilt files for Windows x64 are on the [Releases](https://github.com/danisommer/hxtra-editor/releases)
+page. Each release has:
+
+- `hxtra-editor-Setup.exe`, the installer. It installs the editor and `hxs` for the current user,
+  without administrator rights; a newer installer replaces the installed version;
+- `hxtra-editor-windows-x64.zip`, the same two programs, portable;
+- a `.sha256` file for each, to check the download;
+- `winget-manifest.zip`, the manifest for the Windows Package Manager (not in the winget community
+  repository yet);
+- a [Scoop](https://scoop.sh) manifest:
+
+  ```powershell
+  scoop install https://github.com/danisommer/hxtra-editor/releases/latest/download/hxtra-editor.json
+  ```
+
+The files are not signed yet, so Windows SmartScreen may warn the first time: choose **More info**,
+then **Run anyway**. The unit's USB driver comes with HX Edit, which has to be installed but closed.
+No model catalog is included (see below).
+
+## Commands
 
 | Command | What it does | Writes to the unit |
 |---|---|---|
@@ -64,6 +89,13 @@ python -m http.server -d work/site 8000
 ```
 
 then open http://localhost:8000.
+
+## Release
+
+Set the version in `Cargo.toml` (`[workspace.package]`), commit it with the updated `Cargo.lock`,
+then push a tag of the same version (`git tag v0.1.0`, `git push origin v0.1.0`).
+`.github/workflows/release.yml` tests, builds and publishes the files above. It also signs them when
+the repository has the `SIGNPATH_*` variables and secret set.
 
 ## Build
 
