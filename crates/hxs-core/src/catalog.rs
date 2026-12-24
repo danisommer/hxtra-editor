@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use rmpv::Value;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
 
@@ -16,10 +16,12 @@ pub const FILE_NAME: &str = "hxs-catalog.json";
 pub const ENV_VAR: &str = "HXS_CATALOG";
 const APP_FOLDER: &str = "hxtra-editor";
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Catalog {
     pub format: String,
     pub version: u32,
+    #[serde(default)]
+    pub generator: Option<Generator>,
     pub source: Source,
     pub models: Vec<Model>,
     #[serde(default)]
@@ -28,7 +30,14 @@ pub struct Catalog {
     by_preset_id: HashMap<u64, usize>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// The tool that wrote the catalog.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Generator {
+    pub tool: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Source {
     pub md5: String,
     pub product: Option<String>,
@@ -38,12 +47,12 @@ pub struct Source {
     pub hxtra: Option<Hxtra>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Hxtra {
     pub features: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Model {
     pub preset_id: u64,
     pub model_id: u64,
@@ -55,6 +64,7 @@ pub struct Model {
     pub subcategory: Option<String>,
     pub legacy: Option<bool>,
     pub dsp_cost: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hxtra_added: Option<bool>,
     #[serde(default)]
     pub role: Option<String>,
@@ -69,7 +79,7 @@ pub const DSP_LIMIT: u64 = 9000;
 pub const ROLE_CAPTURE: &str = "capture";
 pub const ROLE_CAPTURE_SLOT: &str = "capture_slot";
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Param {
     pub index: usize,
     pub slot: u64,
@@ -87,12 +97,13 @@ pub struct Param {
     pub visible: bool,
     #[serde(default)]
     pub sync: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hxtra_added: Option<bool>,
     #[serde(default)]
     pub role: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ParamKind {
     Float,
@@ -102,13 +113,13 @@ pub enum ParamKind {
     Data,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Choice {
     pub value: i64,
     pub label: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Folder {
     pub category: Option<String>,
     pub category_index: u64,
@@ -117,7 +128,7 @@ pub struct Folder {
     pub items: Vec<FolderItem>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct FolderItem {
     pub title: String,
     pub kind: u64,
@@ -143,8 +154,34 @@ impl Catalog {
         if c.format != FORMAT || c.version != FORMAT_VERSION {
             return Err(Error::Catalog(format!("this is a {} v{} file; this build reads {FORMAT} v{FORMAT_VERSION}", c.format, c.version)));
         }
-        c.by_preset_id = c.models.iter().enumerate().map(|(i, m)| (m.preset_id, i)).collect();
+        c.index();
         Ok(c)
+    }
+
+    /// A catalog of these models, in this build's format.
+    pub(crate) fn new(generator: Option<Generator>, source: Source, models: Vec<Model>, browser: Vec<Folder>) -> Result<Self> {
+        let mut c = Catalog { format: FORMAT.to_owned(), version: FORMAT_VERSION, generator, source, models, browser, by_preset_id: HashMap::new() };
+        if c.models.is_empty() {
+            return Err(Error::Catalog("no models were found in the firmware".into()));
+        }
+        c.index();
+        Ok(c)
+    }
+
+    fn index(&mut self) {
+        self.by_preset_id = self.models.iter().enumerate().map(|(i, m)| (m.preset_id, i)).collect();
+    }
+
+    /// Write the catalog to the user's data folder, replacing the one there only once the new
+    /// file is complete. Returns its path.
+    pub fn save_to_data_folder(&self) -> Result<PathBuf> {
+        let dir = data_folder().ok_or_else(|| Error::Catalog("no data folder (APPDATA is not set)".into()))?;
+        std::fs::create_dir_all(&dir)?;
+        let dest = dir.join(FILE_NAME);
+        let partial = dest.with_extension("json.part");
+        std::fs::write(&partial, serde_json::to_vec(self)?)?;
+        std::fs::rename(&partial, &dest)?;
+        Ok(dest)
     }
 
     pub fn load(path: &Path) -> Result<Self> {

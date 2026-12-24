@@ -7,7 +7,8 @@
 #ifndef BinDir
   #define BinDir "target\release"
 #endif
-#define AppName "hxtra-editor"
+#define AppName "HXtra Editor"
+#define OldAppName "hxtra-editor"
 #define AppExe "hxtra-editor.exe"
 #define AppUrl "https://github.com/danisommer/hxtra-editor"
 #define DataDir "{userappdata}\hxtra-editor"
@@ -20,7 +21,7 @@ AppPublisher=danisommer
 AppPublisherURL={#AppUrl}
 AppSupportURL={#AppUrl}/issues
 AppUpdatesURL={#AppUrl}/releases
-DefaultDirName={autopf}\{#AppName}
+DefaultDirName={autopf}\hxtra-editor
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
@@ -29,6 +30,7 @@ MinVersion=10.0
 ShowLanguageDialog=auto
 WizardStyle=modern
 SetupIconFile=crates\hxs-gui\assets\icon.ico
+AppMutex=Local\HXtraEditor.Window
 UninstallDisplayName={#AppName}
 UninstallDisplayIcon={app}\{#AppExe}
 VersionInfoVersion={#AppVersion}
@@ -52,6 +54,10 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "{#BinDir}\hxtra-editor.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\hxs.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"
+
+[InstallDelete]
+Type: files; Name: "{autoprograms}\{#OldAppName}.lnk"
+Type: files; Name: "{autodesktop}\{#OldAppName}.lnk"
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"

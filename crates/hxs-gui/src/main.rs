@@ -4,7 +4,9 @@
 
 mod editor;
 mod icons;
+mod instance;
 mod knob;
+mod setup;
 mod theme;
 mod window;
 
@@ -30,6 +32,7 @@ use rmpv::Value;
 const TIMEOUT: Duration = Duration::from_secs(5);
 const LOG_LINES: usize = 500;
 const IR_SLOTS: u64 = 128;
+const APP_NAME: &str = "HXtra Editor";
 const TOOL: &str = concat!("hxtra-editor ", env!("CARGO_PKG_VERSION"));
 
 /// What the editor talks to: the unit on USB, or the demo unit (`--demo`).
@@ -44,12 +47,23 @@ fn main() -> eframe::Result<()> {
         true => Unit::Demo,
         false => Unit::Usb,
     };
+    let _instance = match unit {
+        Unit::Usb => match instance::claim(APP_NAME) {
+            Ok(Some(instance)) => Some(instance),
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                eprintln!("could not check for another window: {e}");
+                None
+            }
+        },
+        Unit::Demo => None,
+    };
     if let Err(e) = hxs_core::trace_to(&session_log_path()) {
         eprintln!("no session log: {e}");
     }
     let title = match unit {
-        Unit::Usb => "hxtra-editor",
-        Unit::Demo => "hxtra-editor (demo)",
+        Unit::Usb => APP_NAME.to_owned(),
+        Unit::Demo => format!("{APP_NAME} (demo)"),
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 840.0]).with_min_inner_size([900.0, 560.0]).with_title(title).with_decorations(false).with_icon(window_icon()),
@@ -196,6 +210,8 @@ struct App {
     catalog_note: String,
     catalog_path: String,
     catalog_ignored: bool,
+    /// The catalog setup screen, shown in place of the editor while set.
+    setup: Option<setup::Setup>,
     style: NameStyle,
     irs: Vec<IrSlot>,
     nam_file: String,
@@ -256,6 +272,7 @@ impl App {
             catalog_note: String::new(),
             catalog_path: String::new(),
             catalog_ignored: false,
+            setup: None,
             style: NameStyle::Unit,
             irs: Vec::new(),
             nam_file: String::new(),
@@ -297,7 +314,7 @@ impl App {
             ed: editor::EditorState::default(),
         };
         match unit {
-            Unit::Usb => app.load_catalog(None),
+            Unit::Usb => app.open_catalog(),
             Unit::Demo => app.load_demo_catalog(),
         }
         app
@@ -314,6 +331,34 @@ impl App {
         }
     }
 
+    /// Load the catalog, opening the setup screen when there is none to load.
+    fn open_catalog(&mut self) {
+        self.load_catalog(None);
+        if self.catalog.is_none() {
+            let problem = Catalog::find(None).err().map(|e| e.to_string());
+            self.setup = Some(setup::Setup::new(problem));
+        }
+    }
+
+    fn setup_screen(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let leave = match self.catalog {
+            Some(_) => "Back to the editor",
+            None => "Continue without names",
+        };
+        let Some(setup) = self.setup.as_mut() else { return };
+        let mut outcome = setup::Outcome::Waiting;
+        egui::CentralPanel::default().show(ctx, |ui| outcome = setup.show(ui, frame, leave));
+        match outcome {
+            setup::Outcome::Waiting => {}
+            setup::Outcome::Created(path) => {
+                self.setup = None;
+                self.note(format!("catalog created in {}", path.display()));
+                self.load_catalog(Some(&path));
+            }
+            setup::Outcome::Left => self.setup = None,
+        }
+    }
+
     fn load_catalog(&mut self, path: Option<&Path>) {
         match Catalog::find(path) {
             Ok(Some((p, c))) => {
@@ -325,7 +370,7 @@ impl App {
             }
             Ok(None) => {
                 self.catalog = None;
-                self.catalog_note = "no catalog: names show as numbers. Extract one from your firmware file and load it below.".into();
+                self.catalog_note = "no catalog: names show as numbers. Create one from your firmware file in the catalog screen.".into();
             }
             Err(e) => {
                 self.catalog = None;
@@ -910,6 +955,9 @@ impl App {
     fn catalog_tab(&mut self, ui: &mut egui::Ui) {
         ui.label(&self.catalog_note);
         ui.label("The catalog holds the names of the models and parameters. It is extracted from your own firmware file (stock or HXtra) and never shipped with the editor.");
+        if ui.button("Create from a firmware file...").clicked() {
+            self.setup = Some(setup::Setup::default());
+        }
         ui.horizontal(|ui| {
             ui.label("File:");
             ui.add(egui::TextEdit::singleline(&mut self.catalog_path).desired_width(520.0));
@@ -1017,9 +1065,17 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll();
-        egui::TopBottomPanel::top("top").exact_height(window::TITLE_HEIGHT).frame(egui::Frame::none().fill(theme::PANEL)).show(ctx, |ui| window::title_bar(ui, |ui| self.top_bar(ui)));
+        let title_bar = egui::TopBottomPanel::top("top").exact_height(window::TITLE_HEIGHT).frame(egui::Frame::none().fill(theme::PANEL));
+        if self.setup.is_some() {
+            title_bar.show(ctx, |ui| window::title_bar(ui, |_| {}));
+            self.setup_screen(ctx, frame);
+            window::edges(ctx);
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+        title_bar.show(ctx, |ui| window::title_bar(ui, |ui| self.top_bar(ui)));
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(self.log.back().map_or("", String::as_str));

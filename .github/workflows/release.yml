@@ -126,7 +126,7 @@ jobs:
             url         = "https://github.com/$repository/releases/download/$tag/$zip"
             hash        = $hashes[$zip]
             bin         = @('hxs.exe', 'hxtra-editor.exe')
-            shortcuts   = @(, @('hxtra-editor.exe', 'hxtra-editor'))
+            shortcuts   = @(, @('hxtra-editor.exe', 'HXtra Editor'))
           } | ConvertTo-Json -Depth 4 | Out-File dist\hxtra-editor.json -Encoding utf8NoBOM
           $id = "$owner.hxtra-editor"
           @"
@@ -154,7 +154,7 @@ jobs:
           PackageLocale: en-US
           Publisher: $owner
           PublisherUrl: https://github.com/$owner
-          PackageName: hxtra-editor
+          PackageName: HXtra Editor
           PackageUrl: https://github.com/$repository
           License: GPL-3.0-or-later
           LicenseUrl: https://github.com/$repository/blob/$tag/LICENSE

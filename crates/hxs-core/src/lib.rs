@@ -12,6 +12,7 @@ pub mod chain;
 pub mod demo;
 pub mod device;
 pub mod error;
+pub mod extract;
 pub mod globals;
 pub mod link;
 pub mod midi;

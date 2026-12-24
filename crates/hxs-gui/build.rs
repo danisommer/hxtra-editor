@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const ICON: &str = "assets/icon.ico";
-const PRODUCT: &str = "hxtra-editor";
+const PRODUCT: &str = "HXtra Editor";
 const INTERNAL_NAME: &str = "hxtra-editor";
 const ORIGINAL_FILENAME: &str = "hxtra-editor.exe";
 const LANGUAGE: u16 = 0x0409;
