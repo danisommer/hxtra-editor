@@ -1289,7 +1289,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hxs-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1299,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "hxs-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "md-5",
  "midir",
@@ -1315,7 +1315,7 @@ dependencies = [
 
 [[package]]
 name = "hxs-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "hxs-core",
