@@ -28,6 +28,8 @@ pub enum Error {
     Refused { cmd: u8, status: u64, code: Option<i64> },
     #[error("preset file: {0}")]
     Preset(String),
+    #[error("{0}")]
+    Propagation(String),
     #[error("backup: {0}")]
     Backup(String),
     #[error("MessagePack: {0}")]

@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::link::Link;
 use crate::msg::{self, empty_map, int_map};
+use crate::preset::PresetFile;
 use crate::session::{ChannelId, Port, Session};
 use crate::{Error, Result};
 
@@ -99,6 +100,12 @@ pub fn setlist_blob(order: &[PresetEntry]) -> Vec<u8> {
         out.extend_from_slice(&(e.flags.flag_7d.unwrap_or(0) as u32).to_be_bytes());
     }
     out
+}
+
+/// The slot the preset at `slot` of `before` holds in `after`, when the reordering moved it.
+pub fn moved_slot(before: &[PresetEntry], after: &[PresetEntry], slot: usize) -> Option<usize> {
+    let file_id = before.iter().find(|p| p.slot == slot)?.file_id;
+    after.iter().find(|p| p.file_id == file_id).map(|p| p.slot).filter(|&new| new != slot)
 }
 
 pub(crate) mod librarian_cmd {
@@ -359,6 +366,44 @@ impl Stomp {
     pub fn setlists(&mut self) -> Result<Vec<IndexedEntry>> {
         let r = self.session.request(self.librarian, librarian_cmd::SETLISTS, Value::Nil)?;
         single_entry_maps(&r, "setlist list").map(|v| v.into_iter().map(|(index, v)| IndexedEntry { index, name: msg::text(v).unwrap_or_default(), md5: None }).collect())
+    }
+
+    /// The body of the block a favorite holds.
+    pub fn favorite_body(&mut self, index: u64) -> Result<Value> {
+        let favorite = self.favorite(index)?;
+        msg::get(&favorite, key::FAVORITE_BLOCK).and_then(|cell| msg::get(cell, CELL_BODY)).cloned().ok_or_else(|| missing("favorite", "block"))
+    }
+
+    /// Replace the block a favorite holds, keeping the favorite's number and name.
+    pub fn update_favorite(&mut self, index: u64, body: Value) -> Result<()> {
+        let updated = with_favorite_block(&self.favorite(index)?, body)?;
+        self.batch_begin()?;
+        let written = self.write_favorite(index, &updated);
+        let ended = self.batch_end();
+        written?;
+        ended
+    }
+
+    /// A copy of the blockless preset named [`EMPTY_PRESET`] that the setlist holds most of.
+    fn empty_preset(&mut self, setlist: u64) -> Result<Vec<u8>> {
+        let mut candidates = Vec::new();
+        for entry in self.preset_list(setlist)?.into_iter().filter(|p| p.name == EMPTY_PRESET) {
+            let file = self.preset_file(setlist, entry.slot)?;
+            if PresetFile::parse(file.clone())?.occupied_positions().is_empty() {
+                candidates.push(file);
+            }
+        }
+        most_common(candidates).ok_or_else(|| Error::Preset(format!("clearing needs a preset named \"{EMPTY_PRESET}\" without blocks to copy, and there is none")))
+    }
+
+    /// Overwrite each slot with the unit's own empty preset.
+    pub fn clear_presets(&mut self, setlist: u64, slots: &[usize]) -> Result<()> {
+        self.batch_begin()?;
+        let file = self.empty_preset(setlist);
+        let written = file.and_then(|f| slots.iter().try_for_each(|&slot| self.upload_preset(setlist, slot, EMPTY_PRESET, ListFlags::default(), &f)));
+        let ended = self.batch_end();
+        written?;
+        ended
     }
 
     /// Presets in slot order; each entry is keyed by the preset's file id.
@@ -805,6 +850,26 @@ pub fn favorite_without_number(favorite: &Value) -> Value {
     )
 }
 
+/// The name of an unused preset.
+pub const EMPTY_PRESET: &str = "Empty";
+
+/// The value that appears most often.
+fn most_common(values: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    let mut counts = std::collections::BTreeMap::new();
+    values.into_iter().for_each(|v| *counts.entry(v).or_insert(0usize) += 1);
+    counts.into_iter().max_by_key(|(_, n)| *n).map(|(v, _)| v)
+}
+
+/// `favorite` with the body of the grid cell it holds (`0x40`, key 20) replaced.
+fn with_favorite_block(favorite: &Value, body: Value) -> Result<Value> {
+    let replaced = |map: &Value, key: u64, new: Value| -> Result<Value> {
+        let entries = map.as_map().filter(|_| msg::get(map, key).is_some()).ok_or_else(|| missing("favorite", "block"))?;
+        Ok(Value::Map(entries.iter().map(|(k, v)| (k.clone(), if k.as_u64() == Some(key) { new.clone() } else { v.clone() })).collect()))
+    };
+    let cell = msg::get(favorite, key::FAVORITE_BLOCK).ok_or_else(|| missing("favorite", "block"))?;
+    replaced(favorite, key::FAVORITE_BLOCK, replaced(cell, CELL_BODY, body)?)
+}
+
 fn missing(what: &str, field: &str) -> Error {
     Error::Protocol(format!("{what}: reply has no {field}"))
 }
@@ -972,6 +1037,32 @@ mod tests {
         let hx_edit = "89 70 02 71 ce cd c5 57 12 6d b2 56 4f 58 20 41 43 33 30 20 68 78 73 20 74 65 73 74 00 72 01 73 03 7b c2 7c c2 7d 00 6e da 20 00";
         let head: Vec<String> = sent[..43].iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(head.join(" "), hx_edit, "the params HX Edit sent for this import (capture 17), up to the data");
+    }
+
+    #[test]
+    fn a_reordering_moves_the_slot_of_a_preset() {
+        let list = |ids: &[u64]| ids.iter().enumerate().map(|(slot, &file_id)| PresetEntry { slot, file_id, name: String::new(), flags: ListFlags::default() }).collect::<Vec<_>>();
+        let (before, after) = (list(&[10, 20, 30, 40]), list(&[20, 30, 10, 40]));
+        assert_eq!(moved_slot(&before, &after, 0), Some(2), "the dragged preset");
+        assert_eq!(moved_slot(&before, &after, 1), Some(0), "one shifted by the drag");
+        assert_eq!(moved_slot(&before, &after, 3), None, "untouched");
+        assert_eq!(moved_slot(&before, &after, 9), None);
+    }
+
+    #[test]
+    fn picks_the_most_common_empty_preset() {
+        assert_eq!(most_common(vec![vec![1], vec![2], vec![2]]), Some(vec![2]));
+        assert_eq!(most_common(vec![]), None);
+    }
+
+    #[test]
+    fn replaces_only_the_block_of_a_favorite() {
+        let cell = msg::int_map(&[(CELL_TYPE, Value::from(6)), (CELL_BODY, Value::from("old"))]);
+        let favorite = msg::int_map(&[(key::NAME, Value::from("Swell")), (key::FAVORITE_BLOCK, cell)]);
+        let new_cell = msg::int_map(&[(CELL_TYPE, Value::from(6)), (CELL_BODY, Value::from("new"))]);
+        let want = msg::int_map(&[(key::NAME, Value::from("Swell")), (key::FAVORITE_BLOCK, new_cell)]);
+        assert_eq!(with_favorite_block(&favorite, Value::from("new")).unwrap(), want);
+        assert!(with_favorite_block(&msg::int_map(&[]), Value::from("new")).is_err());
     }
 
     #[test]

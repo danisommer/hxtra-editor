@@ -2,10 +2,12 @@
 //! and the gestures over them: drag and drop (inserting with push everywhere, one block per
 //! column), Ctrl+C/Ctrl+V, Delete, Ctrl+Z/Ctrl+Y (the preset's edits) and Ctrl+S.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{Align2, Color32, FontId, Key, Modifiers, Rect, Sense, Stroke, pos2, vec2};
-use hxs_core::chain::{self, Layout, Op};
+use hxs_core::chain::{self, Junctions, Layout, Op};
+use hxs_core::preset::{PresetFile, Routing};
+use hxs_core::propagate::{self, Hit};
 
 use super::*;
 use crate::{icons, knob, theme};
@@ -29,7 +31,8 @@ pub(crate) enum Focus {
 #[derive(Clone)]
 pub(crate) enum Drag {
     Block(usize),
-    Model { preset_id: u64, cab: Option<u64>, kind: u64, name: String },
+    /// A model, with the values of `favorite` when it comes from one.
+    Model { preset_id: u64, cab: Option<u64>, kind: u64, name: String, favorite: Option<Box<Block>> },
     Presets(Vec<usize>),
 }
 
@@ -38,6 +41,39 @@ pub(crate) enum Drag {
 pub(crate) struct BrowserNav {
     category: Option<String>,
     folder: Option<usize>,
+}
+
+/// One state of the chain that undo and redo return to. `junctions` is `None` for a serial
+/// chain, where the split and the join are not in use.
+struct Step {
+    blocks: Vec<Block>,
+    junctions: Option<Junctions>,
+}
+
+impl Step {
+    fn new(blocks: Vec<Block>, routing: &Routing) -> Self {
+        let parallel = blocks.iter().any(|b| ROW_B.contains(&b.position));
+        let junctions = Junctions::of(routing).filter(|_| parallel);
+        Self { blocks, junctions }
+    }
+}
+
+/// The preset list in a new order, and where the dragged group lands in it.
+#[derive(Clone)]
+struct Reorder {
+    setlist: u64,
+    order: Vec<PresetEntry>,
+    group: std::ops::Range<usize>,
+}
+
+/// An update of a favorite waiting for the user to choose the presets it reaches.
+#[derive(Clone)]
+pub(crate) struct Propagation {
+    index: u64,
+    name: String,
+    body: Value,
+    pub(crate) hits: Vec<Hit>,
+    chosen: Vec<bool>,
 }
 
 #[derive(Default)]
@@ -49,15 +85,46 @@ pub(crate) struct EditorState {
     preset_anchor: Option<usize>,
     preset_clip: Vec<usize>,
     paste_presets: Option<(Vec<usize>, usize)>,
-    history: Vec<Vec<Block>>,
-    redo: Vec<Vec<Block>>,
+    /// A reordering waiting for the user to give up the current preset's unsaved changes.
+    reorder: Option<Reorder>,
+    /// Slots waiting for the user to confirm clearing them.
+    clear_presets: Option<Vec<usize>>,
+    /// The favorite each position's block was last equal to.
+    favorite_of: BTreeMap<usize, u64>,
+    propagation: Option<Propagation>,
+    /// A failed update of a favorite, shown until dismissed.
+    failure: Option<String>,
+    history: Vec<Step>,
+    redo: Vec<Step>,
     browser_search: String,
     browser_nav: BrowserNav,
     footswitch_window: bool,
 }
 
+impl EditorState {
+    /// Drop the links between blocks and favorites, which belong to the loaded preset.
+    pub(crate) fn offer(&mut self, propagation: Propagation) {
+        self.propagation = Some(propagation);
+    }
+
+    pub(crate) fn report(&mut self, failure: Option<String>) {
+        self.failure = failure.or_else(|| self.failure.take());
+    }
+
+    pub(crate) fn forget_favorites(&mut self) {
+        self.favorite_of.clear();
+    }
+}
+
 pub(crate) fn position_name(position: usize) -> String {
     snapshot::slot_label(position).unwrap_or_else(|| format!("#{position}"))
+}
+
+impl Reorder {
+    /// The new order with each entry numbered by its position in it.
+    fn order_slots(&self) -> Vec<PresetEntry> {
+        self.order.iter().enumerate().map(|(slot, p)| PresetEntry { slot, ..p.clone() }).collect()
+    }
 }
 
 fn layout_of(blocks: &[Block]) -> Layout {
@@ -100,6 +167,14 @@ fn droppable(layout: &Layout, drag: &Drag, position: usize) -> bool {
     }
 }
 
+/// The selected presets if `slot` is one of them, else just `slot`.
+fn group_of(selected: &BTreeSet<usize>, slot: usize) -> Vec<usize> {
+    match selected.contains(&slot) {
+        true => selected.iter().copied().collect(),
+        false => vec![slot],
+    }
+}
+
 /// A small button drawn as one of our icons.
 fn icon_button(ui: &mut egui::Ui, icon: &str, tip: &str) -> egui::Response {
     let (rect, r) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
@@ -118,6 +193,7 @@ enum Act {
     Param { position: usize, index: usize, value: Value, old: Value, began: bool },
     Target(Vec<Block>, &'static str),
     Favorite(usize, String),
+    UpdateFavorite(usize, u64, String),
     Bypass(usize, u64),
     FollowSnapshots(usize, bool),
     Controller(usize, usize, stomp::ControllerSource),
@@ -168,12 +244,12 @@ impl App {
 
     fn push_history(&mut self) {
         let Some(d) = &self.device else { return };
-        let snapshot = d.blocks.clone();
-        self.remember(snapshot);
+        let step = Step::new(d.blocks.clone(), &d.routing);
+        self.remember(step);
     }
 
-    fn remember(&mut self, blocks: Vec<Block>) {
-        self.ed.history.push(blocks);
+    fn remember(&mut self, step: Step) {
+        self.ed.history.push(step);
         if self.ed.history.len() > HISTORY {
             self.ed.history.remove(0);
         }
@@ -198,14 +274,18 @@ impl App {
         });
     }
 
-    /// Turn the chain into `target` (undo, redo, paste, switch, defaults).
-    fn reach(&mut self, target: Vec<Block>, label: &str) {
+    /// Turn the chain into `target` (undo, redo, paste, switch, defaults), then put the split
+    /// and the join on `junctions`, if given.
+    fn reach(&mut self, target: Vec<Block>, junctions: Option<Junctions>, label: &str) {
         let Some(d) = &self.device else { return };
         let c = self.catalog_in_use();
         match chain::reconcile(&d.blocks, &target, defaults_of(c)) {
             Ok(ops) => {
                 let ops = without_data(c, &target, ops);
-                self.edit_job(label, move |s| chain::apply(s, &ops));
+                self.edit_job(label, move |s| {
+                    chain::apply(s, &ops)?;
+                    junctions.map_or(Ok(()), |j| chain::restore_junctions(s, j))
+                });
             }
             Err(e) => self.note(format!("{label}: {e}")),
         }
@@ -220,6 +300,7 @@ impl App {
         let (setlist, current) = (d.current.setlist, d.current.slot as usize);
         let modifiers = ui.input(|i| i.modifiers);
         let (mut click, mut reorder, mut copy, mut paste, mut export) = (None, None, None, None, None);
+        let mut clear = None;
         let selected = &self.ed.presets_selected;
         egui::ScrollArea::vertical().id_salt("presets").show(ui, |ui| {
             for p in &d.presets {
@@ -249,6 +330,10 @@ impl App {
                     }
                     if ui.add_enabled(!self.ed.preset_clip.is_empty(), egui::Button::new("Paste over, from here  (Ctrl+V)")).clicked() {
                         paste = Some(p.slot);
+                        ui.close_menu();
+                    }
+                    if ui.button("Delete...  (Del)").clicked() {
+                        clear = Some(group_of(selected, p.slot));
                         ui.close_menu();
                     }
                     if ui.button("Export to a file...").clicked() {
@@ -290,6 +375,9 @@ impl App {
         if let Some(to) = paste {
             self.ed.paste_presets = Some((self.ed.preset_clip.clone(), to));
         }
+        if clear.is_some() {
+            self.ed.clear_presets = clear;
+        }
         if let Some((slot, name)) = export {
             self.export_slot = slot;
             self.export_file = default_export_path(slot, &name);
@@ -307,12 +395,48 @@ impl App {
         if order.iter().map(|p| p.file_id).eq(d.presets.iter().map(|p| p.file_id)) {
             return;
         }
-        self.ed.presets_selected = (at..at + moving.len()).collect();
-        self.ed.preset_anchor = Some(at);
+        let reorder = Reorder { setlist, order, group: at..at + moving.len() };
+        let current_moves = stomp::moved_slot(&d.presets, &reorder.order_slots(), d.current.slot as usize).is_some();
+        match current_moves && (d.edited || d.current.modified) {
+            true => self.ed.reorder = Some(reorder),
+            false => self.apply_reorder(reorder),
+        }
+    }
+
+    /// Store the new order, then load the current preset from the slot it moved to, so that the
+    /// unit follows it and a save does not land on another preset.
+    fn apply_reorder(&mut self, Reorder { setlist, order, group }: Reorder) {
+        let Some(d) = &self.device else { return };
+        let before = d.presets.clone();
+        self.ed.preset_anchor = Some(group.start);
+        self.ed.presets_selected = group.collect();
         self.start_job("moving the presets", move |s| {
+            let current = s.current_preset()?;
             s.reorder_presets(setlist, &order)?;
-            Ok(JobResult::Presets(s.preset_list(setlist)?))
+            let list = s.preset_list(setlist)?;
+            let follow = stomp::moved_slot(&before, &list, current.slot as usize).filter(|_| current.setlist == setlist);
+            Ok(JobResult::ListChanged(list, follow))
         });
+    }
+
+    fn reorder_window(&mut self, ctx: &egui::Context) {
+        let (Some(reorder), Some(d)) = (self.ed.reorder.clone(), &self.device) else { return };
+        let name = d.current.name.clone();
+        let (mut proceed, mut cancel) = (false, false);
+        egui::Window::new("Unsaved changes").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.label(format!("This moves \"{name}\", which is then loaded from its new slot."));
+            ui.label("Its unsaved changes are lost. To keep them, cancel, save and move it again.");
+            ui.horizontal(|ui| {
+                proceed = ui.button("Discard and move").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if proceed || cancel {
+            self.ed.reorder = None;
+        }
+        if proceed {
+            self.apply_reorder(reorder);
+        }
     }
 
     pub(crate) fn browser_panel(&mut self, ui: &mut egui::Ui) {
@@ -325,9 +449,11 @@ impl App {
         };
         let search = self.ed.browser_search.to_lowercase();
         let nav = &mut self.ed.browser_nav;
+        let favorites = &self.favorites;
         let mut chosen = None;
         egui::ScrollArea::vertical().id_salt("browser").show(ui, |ui| {
-            chosen = model_browser(ui, c, style, &search, nav);
+            let from_favorites = favorite_browser(ui, c, favorites, &search);
+            chosen = model_browser(ui, c, style, &search, nav).or(from_favorites);
         });
         if let Some(drag) = chosen {
             self.place(drag);
@@ -444,6 +570,7 @@ impl App {
                 self.op(format!("save preset {slot:03}"), p);
                 if let Some(d) = self.device.as_mut() {
                     d.edited = false;
+                    d.current.modified = false;
                 }
             }
             Err(e) => self.note(format!("not saved: {e}")),
@@ -648,8 +775,6 @@ impl App {
         let mut acts = Vec::new();
         let style = self.style;
         let hidden = self.show_hidden;
-        let catalog = self.catalog.as_ref().filter(|_| !self.catalog_ignored);
-        let irs = &self.irs;
         let Some(position) = self.ed.selected else {
             ui.weak("Select a block to edit it; drag models from the list on the left onto the chain.");
             return acts;
@@ -657,6 +782,9 @@ impl App {
         if [hxs_core::preset::CELL_INPUT, hxs_core::preset::CELL_OUTPUT, hxs_core::preset::CELL_SPLIT, hxs_core::preset::CELL_JOIN].contains(&position) {
             return self.routing_panel(ui, position);
         }
+        let changed = self.changed_favorite(position);
+        let catalog = self.catalog.as_ref().filter(|_| !self.catalog_ignored);
+        let irs = &self.irs;
         let Some(d) = self.device.as_mut() else { return acts };
         let Some(b) = d.blocks.iter_mut().find(|b| b.position == position) else {
             ui.weak(format!("{} is empty: click a model in the list on the left to add it here, or drop one here.", position_name(position)));
@@ -682,6 +810,14 @@ impl App {
                     ui.menu_button("...", |ui| block_menu(ui, b, catalog, model, style, &mut self.show_hidden, &mut acts));
                 });
             });
+            if let Some((index, name)) = &changed {
+                ui.horizontal(|ui| {
+                    ui.colored_label(theme::SELECTED, format!("Changed from the favorite \"{name}\"."));
+                    if ui.button("Update favorite...").on_hover_text("Replace the favorite's settings with this block's, and choose which presets using the old ones get them too.").clicked() {
+                        acts.push(Act::UpdateFavorite(position, *index, name.clone()));
+                    }
+                });
+            }
             ui.separator();
             param_grid(ui, position, model, &mut b.params, hidden, irs, true, &mut acts);
         });
@@ -747,6 +883,7 @@ impl App {
             }
             Act::BypassMidi(p, cc) => self.edit_job("assigning the virtual footswitch", move |s| s.assign_bypass_midi(p as u64, cc)),
             Act::MoveJunction(join, to) => {
+                self.push_history();
                 let routing = self.device.as_mut().map(|d| &mut d.routing);
                 if let Some(j) = routing.and_then(|r| if join { r.join.as_mut() } else { r.split.as_mut() }) {
                     j.position = to;
@@ -759,7 +896,8 @@ impl App {
                     if let Some(v) = before.iter_mut().find(|b| b.position == position).and_then(|b| b.params.get_mut(index)) {
                         *v = old;
                     }
-                    self.remember(before);
+                    let step = self.device.as_ref().map(|d| Step::new(before, &d.routing));
+                    step.into_iter().for_each(|s| self.remember(s));
                 }
                 let pending = self.handle.set_parameter(position as u64, 0, index as u64, value);
                 self.op(format!("{} parameter {index}", position_name(position)), pending);
@@ -769,7 +907,18 @@ impl App {
                 self.push_history();
                 let replaced: Vec<usize> = target.iter().map(|t| t.position).collect();
                 let full: Vec<Block> = blocks.iter().filter(|b| !replaced.contains(&b.position)).cloned().chain(target).collect();
-                self.reach(full, label);
+                self.reach(full, None, label);
+            }
+            Act::UpdateFavorite(p, index, name) => {
+                let Some(setlist) = self.device.as_ref().map(|d| d.current.setlist) else { return };
+                self.start_job("looking for the favorite in the presets", move |s| {
+                    let old = s.favorite_body(index)?;
+                    let edit = PresetFile::parse(s.edit_buffer()?)?;
+                    let body = edit.block_body(p).ok_or_else(|| hxs_core::Error::Preset(format!("no block at position {p}")))?;
+                    let hits = propagate::scan(s, setlist, &old)?;
+                    let chosen = vec![true; hits.len()];
+                    Ok(JobResult::Propagation(Propagation { index, name, body, hits, chosen }))
+                });
             }
             Act::Favorite(p, name) => self.new_favorite = Some((p as u64, name)),
             Act::Bypass(p, fs) => self.edit_job("assigning the footswitch", move |s| s.assign_bypass(p as u64, fs)),
@@ -806,36 +955,48 @@ impl App {
                 }
                 None => self.note("no free column to move into".to_owned()),
             },
-            Drag::Model { preset_id, cab, kind, .. } if layout.contains_key(&to) => {
+            Drag::Model { preset_id, cab, kind, favorite, .. } if layout.contains_key(&to) => {
                 let Some(old) = d.blocks.iter().find(|b| b.position == to).cloned() else { return };
                 let c = self.catalog_in_use();
                 let same_effect = |from: &Model, new: &Model| from.preset_id == new.preset_id || c.is_some_and(|c| c.variants(from).iter().any(|v| v.preset_id == new.preset_id));
-                let params = match (c.and_then(|c| c.model(old.preset_id)), c.and_then(|c| c.model(preset_id))) {
-                    (Some(from), Some(new)) if same_effect(from, new) => catalog::carry_values(from, &old.params, new),
-                    (_, Some(new)) => Ok(new.params.iter().map(Param::default_value).collect()),
-                    (_, None) => Err(hxs_core::Error::Catalog(format!("model {preset_id} is not in the catalog"))),
+                let params = match (favorite, c.and_then(|c| c.model(old.preset_id)), c.and_then(|c| c.model(preset_id))) {
+                    (Some(favorite), _, _) => Ok(favorite.params),
+                    (None, Some(from), Some(new)) if same_effect(from, new) => catalog::carry_values(from, &old.params, new),
+                    (None, _, Some(new)) => Ok(new.params.iter().map(Param::default_value).collect()),
+                    (None, _, None) => Err(hxs_core::Error::Catalog(format!("model {preset_id} is not in the catalog"))),
                 };
                 match params {
                     Ok(params) => {
                         let target: Vec<Block> = d.blocks.iter().filter(|b| b.position != to).cloned().chain(std::iter::once(Block { preset_id, cab, kind: Some(kind), params, ..old })).collect();
                         self.ed.selected = Some(to);
                         self.push_history();
-                        self.reach(target, "replacing the block");
+                        self.reach(target, None, "replacing the block");
                     }
                     Err(e) => self.note(format!("cannot replace: {e}")),
                 }
             }
-            Drag::Model { preset_id, cab, kind, name } => match chain::insert(&layout, NEW_BLOCK, None, to) {
+            Drag::Model { preset_id, cab, kind, name, favorite } => match chain::insert(&layout, NEW_BLOCK, None, to) {
                 Some(new) => {
                     let Some(target) = new.iter().find(|(_, id)| **id == NEW_BLOCK).map(|(p, _)| *p) else { return };
                     let existing: Layout = new.into_iter().filter(|(_, id)| *id != NEW_BLOCK).collect();
                     let moves = chain::plan_moves(&layout, &existing);
-                    self.ed.selected = Some(target);
-                    self.push_history();
-                    self.edit_job(&format!("adding {name}"), move |s| {
-                        moves.iter().try_for_each(|(a, b)| s.move_block(*a as u64, *b as u64))?;
-                        s.add_block(target as u64, preset_id, cab, kind)
-                    });
+                    let c = self.catalog_in_use();
+                    let block = favorite.map(|f| Block { position: target, ..*f });
+                    let ops = match &block {
+                        Some(b) => chain::reconcile(&[], std::slice::from_ref(b), defaults_of(c)).map(|ops| without_data(c, std::slice::from_ref(b), ops)),
+                        None => Ok(vec![Op::Add { position: target as u64, preset_id, cab, kind }]),
+                    };
+                    match ops {
+                        Ok(ops) => {
+                            self.ed.selected = Some(target);
+                            self.push_history();
+                            self.edit_job(&format!("adding {name}"), move |s| {
+                                moves.iter().try_for_each(|(a, b)| s.move_block(*a as u64, *b as u64))?;
+                                chain::apply(s, &ops)
+                            });
+                        }
+                        Err(e) => self.note(format!("cannot add {name}: {e}")),
+                    }
                 }
                 None => self.note("no free column: the chain already has a block in every column".to_owned()),
             },
@@ -871,7 +1032,7 @@ impl App {
                 let rest: Vec<Block> = d.blocks.iter().filter(|b| b.position != p && chain::column_of(b.position) != chain::column_of(p)).cloned().collect();
                 let target: Vec<Block> = rest.into_iter().chain(std::iter::once(Block { position: p, ..clip })).collect();
                 self.push_history();
-                self.reach(target, "pasting the block");
+                self.reach(target, None, "pasting the block");
             }
             Focus::Presets => {
                 let to = self.ed.presets_selected.first().copied().or_else(|| self.device.as_ref().map(|d| d.current.slot as usize));
@@ -883,15 +1044,15 @@ impl App {
     }
 
     fn undo(&mut self) {
-        let (Some(target), Some(d)) = (self.ed.history.pop(), &self.device) else { return };
-        self.ed.redo.push(d.blocks.clone());
-        self.reach(target, "undoing");
+        let (Some(step), Some(d)) = (self.ed.history.pop(), &self.device) else { return };
+        self.ed.redo.push(Step::new(d.blocks.clone(), &d.routing));
+        self.reach(step.blocks, step.junctions, "undoing");
     }
 
     fn redo(&mut self) {
-        let (Some(target), Some(d)) = (self.ed.redo.pop(), &self.device) else { return };
-        self.ed.history.push(d.blocks.clone());
-        self.reach(target, "redoing");
+        let (Some(step), Some(d)) = (self.ed.redo.pop(), &self.device) else { return };
+        self.ed.history.push(Step::new(d.blocks.clone(), &d.routing));
+        self.reach(step.blocks, step.junctions, "redoing");
     }
 
     pub(crate) fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -924,15 +1085,25 @@ impl App {
                 self.save_current(setlist, slot);
             }
         }
-        if delete && self.ed.focus == Focus::Chain {
-            if let Some(p) = self.ed.selected {
-                self.remove_block(p);
+        match (delete, self.ed.focus) {
+            (true, Focus::Chain) => {
+                if let Some(p) = self.ed.selected {
+                    self.remove_block(p);
+                }
             }
+            (true, Focus::Presets) if !self.ed.presets_selected.is_empty() => {
+                self.ed.clear_presets = Some(self.ed.presets_selected.iter().copied().collect());
+            }
+            _ => {}
         }
     }
 
     pub(crate) fn editor_windows(&mut self, ctx: &egui::Context) {
         self.paste_presets_window(ctx);
+        self.reorder_window(ctx);
+        self.clear_presets_window(ctx);
+        self.propagation_window(ctx);
+        self.failure_window(ctx);
         self.favorite_window(ctx);
         self.footswitch_window(ctx);
     }
@@ -976,6 +1147,110 @@ impl App {
         if cancel {
             self.ed.paste_presets = None;
         }
+    }
+
+    fn clear_presets_window(&mut self, ctx: &egui::Context) {
+        let (Some(slots), Some(d)) = (self.ed.clear_presets.clone(), &self.device) else { return };
+        let (setlist, current) = (d.current.setlist, d.current.slot as usize);
+        let names: Vec<String> = slots.iter().filter_map(|s| d.presets.get(*s)).map(|p| format!("{:03} \"{}\"", p.slot, p.name)).collect();
+        let (mut clear, mut cancel) = (false, false);
+        egui::Window::new("Delete presets").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.label("These are replaced by an empty preset on the unit. This cannot be undone here:");
+            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                names.iter().for_each(|n| {
+                    ui.label(n);
+                });
+            });
+            ui.horizontal(|ui| {
+                clear = ui.button("Delete").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if clear || cancel {
+            self.ed.clear_presets = None;
+        }
+        if clear {
+            self.start_job("deleting the presets", move |s| {
+                s.clear_presets(setlist, &slots)?;
+                Ok(JobResult::ListChanged(s.preset_list(setlist)?, slots.contains(&current).then_some(current)))
+            });
+        }
+    }
+
+    fn failure_window(&mut self, ctx: &egui::Context) {
+        let Some(failure) = &self.ed.failure else { return };
+        let mut dismissed = false;
+        egui::Window::new("Update favorite failed").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.set_max_width(520.0);
+            ui.add(egui::Label::new(failure).wrap().selectable(true));
+            dismissed = ui.button("OK").clicked();
+        });
+        if dismissed {
+            self.ed.failure = None;
+        }
+    }
+
+    fn propagation_window(&mut self, ctx: &egui::Context) {
+        let Some(d) = &self.device else { return };
+        let (setlist, current, edited) = (d.current.setlist, d.current.slot as usize, d.edited);
+        let Some(p) = self.ed.propagation.as_mut() else { return };
+        let (mut update, mut cancel) = (false, false);
+        egui::Window::new("Update favorite").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.label(format!("\"{}\" gets the new settings.", p.name));
+            match p.hits.is_empty() {
+                true => {
+                    ui.label("No saved preset has a block with the old ones.");
+                }
+                false => {
+                    ui.label("Also update these presets, which have blocks with the old ones:");
+                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                        for (hit, chosen) in p.hits.iter().zip(p.chosen.iter_mut()) {
+                            let at: Vec<String> = hit.positions.iter().map(|&b| position_name(b)).collect();
+                            ui.checkbox(chosen, format!("{:03} \"{}\"  ({})", hit.slot, hit.name, at.join(", ")));
+                        }
+                    });
+                    ui.weak("The favorite and these presets are saved to disk first. Values held by snapshots are kept.");
+                    if edited && p.hits.iter().zip(&p.chosen).any(|(h, c)| *c && h.slot == current) {
+                        ui.colored_label(theme::SELECTED, "The current preset is rewritten and reloaded: its other unsaved changes are lost.");
+                    }
+                }
+            }
+            ui.horizontal(|ui| {
+                update = ui.button("Update").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if cancel {
+            self.ed.propagation = None;
+        }
+        if !update {
+            return;
+        }
+        let Some(p) = self.ed.propagation.take() else { return };
+        let hits: Vec<Hit> = p.hits.into_iter().zip(p.chosen).filter_map(|(h, c)| c.then_some(h)).collect();
+        let keep = PathBuf::from(default_backup_dir());
+        let reload = hits.iter().any(|h| h.slot == current).then_some(current);
+        self.start_job("updating the favorite", move |s| {
+            let failure = propagate::apply(s, setlist, p.index, &hits, &p.body, &keep).err().map(|e| e.to_string());
+            let favorites = match read_favorites(s) {
+                Ok(JobResult::Favorites(favorites)) => Some(favorites),
+                _ => None,
+            };
+            Ok(JobResult::Propagated(favorites, reload, failure))
+        });
+    }
+
+    /// The favorite the block at `position` was loaded equal to and no longer matches.
+    fn changed_favorite(&mut self, position: usize) -> Option<(u64, String)> {
+        let block = self.device.as_ref()?.blocks.iter().find(|b| b.position == position)?;
+        let equal = |f: &&FavoriteView| f.block.as_ref().is_some_and(|fb| fb.same_settings(block));
+        if let Some(f) = self.favorites.iter().find(equal) {
+            self.ed.favorite_of.insert(position, f.index);
+            return None;
+        }
+        let linked = *self.ed.favorite_of.get(&position)?;
+        let same_model = |f: &&FavoriteView| f.index == linked && f.block.as_ref().is_some_and(|fb| fb.preset_id == block.preset_id);
+        self.favorites.iter().find(same_model).map(|f| (f.index, f.name.clone()))
     }
 
     fn favorite_window(&mut self, ctx: &egui::Context) {
@@ -1051,6 +1326,31 @@ impl App {
     }
 }
 
+/// The favorites, each draggable as its model with its saved values; a click returns it.
+fn favorite_browser(ui: &mut egui::Ui, c: &Catalog, favorites: &[FavoriteView], search: &str) -> Option<Drag> {
+    let mut clicked = None;
+    egui::CollapsingHeader::new("Favorites").default_open(!search.is_empty()).show(ui, |ui| {
+        let found = favorites.iter().filter(|f| f.name.to_lowercase().contains(search));
+        for (f, block) in found.filter_map(|f| f.block.as_ref().map(|b| (f, b))) {
+            let Some(kind) = block.kind else { continue };
+            let category = category_of(Some(c), block.preset_id);
+            let r = ui
+                .horizontal(|ui| {
+                    let (dot, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                    icons::category(ui.painter(), dot, &category, theme::category_color(&category));
+                    ui.add(egui::Label::new(&f.name).selectable(false).sense(Sense::click_and_drag()))
+                })
+                .inner;
+            let drag = Drag::Model { preset_id: block.preset_id, cab: block.cab, kind, name: f.name.clone(), favorite: Some(Box::new(block.clone())) };
+            r.dnd_set_drag_payload(drag.clone());
+            if r.clicked() {
+                clicked = Some(drag);
+            }
+        }
+    });
+    clicked
+}
+
 /// The model browser in levels: the categories, then a category's subtypes (its folders), then
 /// the models; a category with a single folder goes straight to its models. A search lists the
 /// matching models of every folder. Each model can be dragged; a click returns it.
@@ -1067,7 +1367,7 @@ fn model_browser(ui: &mut egui::Ui, c: &Catalog, style: NameStyle, search: &str,
                 ui.add(egui::Label::new(&name).selectable(false).sense(Sense::click_and_drag()))
             })
             .inner;
-        let drag = Drag::Model { preset_id: id, cab: it.cab, kind: it.kind, name };
+        let drag = Drag::Model { preset_id: id, cab: it.cab, kind: it.kind, name, favorite: None };
         r.dnd_set_drag_payload(drag.clone());
         if r.clicked() {
             clicked = Some(drag);

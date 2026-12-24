@@ -495,6 +495,7 @@ fn breaks_connection(e: &Error) -> bool {
         | Error::Nam(_)
         | Error::Refused { .. }
         | Error::Preset(_)
+        | Error::Propagation(_)
         | Error::Backup(_)
         | Error::Io(_)
         | Error::Json(_) => false,
