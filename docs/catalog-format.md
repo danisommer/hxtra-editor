@@ -1,9 +1,9 @@
 # hxs-catalog.json (format 1)
 
 The model catalog hxtra-editor reads: the models and parameters of the firmware running on the
-unit, extracted from the user's own `.hxf` by `tools/catalog/hxs_catalog.py`. It is meant to be made
-where the user builds HXtra (its setup page runs the same Python tools in the browser) and to ship
-next to the editor's executable. **It contains data from Line 6's firmware: it is never committed
+unit, extracted from the user's own `.hxf`: by the editor's setup screen
+(`crates/hxs-core/src/extract.rs`), or by `tools/catalog/hxs_catalog.py` and the web page that runs
+it. **It contains data from Line 6's firmware: it is never committed
 to this repository, attached to a release or shared.**
 
 ## Where the editor looks for it
@@ -79,6 +79,9 @@ The editor compares `firmware` with the version in the unit's preset files.
 and `cab` are `preset_id`s (`cab` for Amp+Cab items).
 
 ## Making one
+
+The editor opens a setup screen when it finds no catalog (also: the catalog screen, "Create from a
+firmware file...") and writes it to the data folder. From the command line:
 
 ```
 python tools/catalog/hxs_catalog.py HXTRA/tools HXtra.hxf hxs-catalog.json --stock HX_Stomp_v3.80.0_0x103966115.hxf [--features HX_BPM,...]

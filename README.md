@@ -35,7 +35,8 @@ page. Each release has:
 
 The files are not signed yet, so Windows SmartScreen may warn the first time: choose **More info**,
 then **Run anyway**. The unit's USB driver comes with HX Edit, which has to be installed but closed.
-No model catalog is included (see below).
+No model catalog is included: on first run the editor asks for your firmware file and creates it
+(see below).
 
 ## Commands
 
@@ -70,7 +71,10 @@ rest; snapshots, which the editor recalls over MIDI, do not change in it.
 ### Model catalog
 
 Model and parameter names come from `hxs-catalog.json`, extracted from your own
-firmware file by `tools/catalog/hxs_catalog.py` (format in `docs/catalog-format.md`).
+firmware file (format in `docs/catalog-format.md`). When the editor finds none, it opens a setup
+screen: pick the `.hxf` of the firmware on the unit and, with HXtra, the stock file it was built
+from. `tools/catalog/hxs_catalog.py` does the same from the command line. The firmware layouts and
+the real-world names come from [HXtra](https://github.com/wisemandenny/hxtra).
 One build of `hxs` reads catalogs of stock and HXtra firmware alike: HXtra's real-world
 names, added models and added parameters are marked from the catalog's data
 (`--names unit|line6|real` picks which names to print). `hxs` looks for it in this

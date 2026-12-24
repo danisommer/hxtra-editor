@@ -29,7 +29,7 @@ pub fn title_bar(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
         ui.add_space(10.0);
         let (mark, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
         icons::ui(ui.painter(), mark.expand(4.0), "footswitch", theme::ACCENT);
-        ui.label(egui::RichText::new("hxtra-editor").color(theme::MUTED));
+        ui.label(egui::RichText::new(crate::APP_NAME).color(theme::MUTED));
         ui.add_space(8.0);
         content(ui);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
