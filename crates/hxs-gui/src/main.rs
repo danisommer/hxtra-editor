@@ -52,7 +52,7 @@ fn main() -> eframe::Result<()> {
         Unit::Demo => "hxtra-editor (demo)",
     };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 840.0]).with_min_inner_size([900.0, 560.0]).with_title(title).with_decorations(false),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 840.0]).with_min_inner_size([900.0, 560.0]).with_title(title).with_decorations(false).with_icon(window_icon()),
         ..Default::default()
     };
     eframe::run_native(
@@ -1092,6 +1092,11 @@ fn install_catalog(from: &Path) -> hxs_core::Result<PathBuf> {
     let dest = dir.join(catalog::FILE_NAME);
     std::fs::copy(from, &dest)?;
     Ok(dest)
+}
+
+/// The executable's icon, for the window and the taskbar (scripts/make_icon.py).
+fn window_icon() -> egui::IconData {
+    egui::IconData { rgba: include_bytes!("../assets/icon.rgba").to_vec(), width: 64, height: 64 }
 }
 
 /// A log of this run, with every request to the unit, under `%APPDATA%\hxtra-editor\logs`.
