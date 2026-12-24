@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use rmpv::Value;
 
-use crate::preset::{Block, ROW_A, ROW_B};
+use crate::preset::{Block, PresetFile, ROW_A, ROW_B, Routing};
 use crate::stomp::Stomp;
 use crate::{Error, Result};
 
@@ -171,6 +171,38 @@ fn values_from(baseline: &[Value], target: &Block, position: u64) -> Vec<Op> {
     set.map(|(i, v)| Op::Set { position, index: i as u64, value: v.clone() }).collect()
 }
 
+/// The column boundaries the split and the join sit on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Junctions {
+    pub split: u64,
+    pub join: u64,
+}
+
+impl Junctions {
+    /// `None` when the grid lacks either one.
+    pub fn of(routing: &Routing) -> Option<Self> {
+        Some(Self { split: routing.split.as_ref()?.position, join: routing.join.as_ref()?.position })
+    }
+}
+
+/// The moves `(join, to)` that bring the split and the join from `current` to `target`, ordered
+/// so that the split never reaches the join on the way.
+pub fn junction_moves(current: Junctions, target: Junctions) -> Vec<(bool, u64)> {
+    let split = (current.split != target.split).then_some((false, target.split));
+    let join = (current.join != target.join).then_some((true, target.join));
+    match target.split >= current.join {
+        true => join.into_iter().chain(split).collect(),
+        false => split.into_iter().chain(join).collect(),
+    }
+}
+
+/// Read where the unit has the split and the join, and move them to `target`.
+pub fn restore_junctions(stomp: &mut Stomp, target: Junctions) -> Result<()> {
+    let routing = PresetFile::parse(stomp.edit_buffer()?)?.routing();
+    let current = Junctions::of(&routing).ok_or_else(|| Error::Preset("the grid has no split and join".into()))?;
+    junction_moves(current, target).into_iter().try_for_each(|(join, to)| stomp.move_junction(join, to))
+}
+
 /// Send the edits, in order.
 pub fn apply(stomp: &mut Stomp, ops: &[Op]) -> Result<()> {
     for op in ops {
@@ -240,6 +272,15 @@ mod tests {
             at.insert(*to, id);
         }
         assert_eq!(at, layout(&[(3, 10), (11, 30)]));
+    }
+
+    #[test]
+    fn junctions_move_without_crossing() {
+        let at = |split, join| Junctions { split, join };
+        assert_eq!(junction_moves(at(4, 9), at(4, 9)), vec![]);
+        assert_eq!(junction_moves(at(4, 9), at(2, 6)), vec![(false, 2), (true, 6)]);
+        assert_eq!(junction_moves(at(1, 3), at(5, 8)), vec![(true, 8), (false, 5)], "the join makes room first");
+        assert_eq!(junction_moves(at(5, 8), at(1, 3)), vec![(false, 1), (true, 3)]);
     }
 
     fn block(position: usize, preset_id: u64, params: Vec<Value>, enabled: bool) -> Block {

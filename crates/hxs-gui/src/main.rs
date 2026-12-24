@@ -44,6 +44,9 @@ fn main() -> eframe::Result<()> {
         true => Unit::Demo,
         false => Unit::Usb,
     };
+    if let Err(e) = hxs_core::trace_to(&session_log_path()) {
+        eprintln!("no session log: {e}");
+    }
     let title = match unit {
         Unit::Usb => "hxtra-editor",
         Unit::Demo => "hxtra-editor (demo)",
@@ -80,8 +83,16 @@ enum JobResult {
     /// An edit the unit refused, with its edit buffer as it now stands.
     Rejected(Vec<u8>, String),
     Favorites(Vec<FavoriteView>),
+    /// Where a favorite's old settings are used, for the user to choose what to update.
+    Propagation(editor::Propagation),
+    /// The favorites after an update (`None` if they could not be read), the slot to load if
+    /// the current preset was rewritten, and what failed.
+    Propagated(Option<Vec<FavoriteView>>, Option<usize>, Option<String>),
     Lists(Vec<IrSlot>, Vec<FavoriteView>),
     Presets(Vec<PresetEntry>),
+    /// The list after presets were moved or cleared, and the slot to load if that changed what
+    /// the current preset is.
+    ListChanged(Vec<PresetEntry>, Option<usize>),
     BankB(usize, Vec<String>),
 }
 
@@ -295,7 +306,9 @@ impl App {
     fn note(&mut self, line: impl Into<String>) {
         let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let (h, m, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
-        self.log.push_back(format!("{h:02}:{m:02}:{s:02} UTC  {}", line.into()));
+        let line = line.into();
+        hxs_core::trace!("ui: {line}");
+        self.log.push_back(format!("{h:02}:{m:02}:{s:02} UTC  {line}"));
         while self.log.len() > LOG_LINES {
             self.log.pop_front();
         }
@@ -380,6 +393,7 @@ impl App {
             routing: parsed.as_ref().map(PresetFile::routing).unwrap_or_default(),
             footswitches: parsed.as_ref().map(PresetFile::footswitches).unwrap_or_default(),
         });
+        self.ed.forget_favorites();
         self.catalog_ignored = false;
         self.check_catalog();
         self.read_bank_b();
@@ -468,6 +482,35 @@ impl App {
                         d.presets = list;
                     }
                 }
+                Ok(JobResult::Propagation(p)) => {
+                    self.note(format!("{label}: {} preset(s) use it", p.hits.len()));
+                    self.ed.offer(p);
+                }
+                Ok(JobResult::Propagated(favorites, reload, failure)) => {
+                    self.note(format!("{label}: {}", failure.as_deref().unwrap_or("done")));
+                    self.favorites = favorites.unwrap_or_else(|| std::mem::take(&mut self.favorites));
+                    self.ed.report(failure);
+                    let load = reload.zip(self.device.as_ref().map(|d| d.current.setlist));
+                    if let Some((slot, setlist)) = load {
+                        let p = self.handle.select_preset(setlist, slot);
+                        self.op(format!("loading preset {slot:03}"), p);
+                    }
+                }
+                Ok(JobResult::ListChanged(list, reload)) => {
+                    self.note(format!("{label}: done"));
+                    let mut load = None;
+                    if let Some(d) = self.device.as_mut() {
+                        d.presets = list;
+                        if let Some(slot) = reload {
+                            d.current.slot = slot as u64;
+                            load = Some((d.current.setlist, slot));
+                        }
+                    }
+                    if let Some((setlist, slot)) = load {
+                        let p = self.handle.select_preset(setlist, slot);
+                        self.op(format!("loading preset {slot:03}"), p);
+                    }
+                }
                 Ok(JobResult::BankB(slot, names)) => {
                     if let Some(d) = self.device.as_mut().filter(|d| d.current.slot as usize == slot) {
                         d.bank_b_names = names;
@@ -498,6 +541,7 @@ impl App {
                     d.edited = false;
                     d.snapshot = Some(1);
                     d.bank_b_names.clear();
+                    self.ed.forget_favorites();
                 }
                 self.load_edit_buffer(edit_buffer);
                 self.read_bank_b();
@@ -1048,6 +1092,13 @@ fn install_catalog(from: &Path) -> hxs_core::Result<PathBuf> {
     let dest = dir.join(catalog::FILE_NAME);
     std::fs::copy(from, &dest)?;
     Ok(dest)
+}
+
+/// A log of this run, with every request to the unit, under `%APPDATA%\hxtra-editor\logs`.
+fn session_log_path() -> PathBuf {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default();
+    base.join("hxtra-editor").join("logs").join(format!("session-{secs}.log"))
 }
 
 fn default_backup_dir() -> String {

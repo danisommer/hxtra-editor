@@ -87,6 +87,14 @@ impl Block {
     }
 }
 
+impl Block {
+    /// Whether both have the same model and values, wherever they sit and whether on or off.
+    /// Parameters one of them does not store are not compared.
+    pub fn same_settings(&self, other: &Block) -> bool {
+        self.preset_id == other.preset_id && self.cab == other.cab && self.ir_hash == other.ir_hash && self.extras == other.extras && self.params.iter().zip(&other.params).all(|(a, b)| a == b)
+    }
+}
+
 /// The grid cells around the blocks (capture 25): input (cell 0, model 516), output (cell 9,
 /// model 517), the split (cell 10) and the join (cell 19).
 pub const CELL_INPUT: usize = 0;
@@ -130,6 +138,33 @@ pub struct Footswitch {
     pub label: String,
     pub color: Option<u64>,
     pub assignments: Vec<FootswitchAssignment>,
+}
+
+/// MessagePack as the unit writes it: strings of 32 bytes or more are str16, never str8.
+fn encode_value(v: &Value) -> Result<Vec<u8>> {
+    let failed = |e: &dyn std::fmt::Display| Error::Preset(format!("encoding a block: {e}"));
+    let mut out = Vec::new();
+    match v {
+        Value::Map(entries) => {
+            rmp::encode::write_map_len(&mut out, entries.len() as u32).map_err(|e| failed(&e))?;
+            for x in entries.iter().flat_map(|(k, v)| [k, v]) {
+                out.extend(encode_value(x)?);
+            }
+        }
+        Value::Array(items) => {
+            rmp::encode::write_array_len(&mut out, items.len() as u32).map_err(|e| failed(&e))?;
+            for x in items {
+                out.extend(encode_value(x)?);
+            }
+        }
+        Value::String(s) if (32..=usize::from(u16::MAX)).contains(&s.as_bytes().len()) => {
+            out.push(0xda);
+            out.extend_from_slice(&(s.as_bytes().len() as u16).to_be_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        other => rmpv::encode::write_value(&mut out, other).map_err(|e| failed(&e))?,
+    }
+    Ok(out)
 }
 
 fn values_at(v: &Value, key: u64) -> Vec<Value> {
@@ -245,6 +280,75 @@ impl PresetFile {
             .collect()
     }
 
+    /// The body of the grid cell at `position`, as the file holds it.
+    pub fn block_body(&self, position: usize) -> Option<Value> {
+        let grid = self.section(SECTION_BLOCKS).and_then(|s| msg::get(&s, BLOCK_GRID_KEY).cloned())?;
+        msg::get(grid.as_array()?.get(position)?, BLOCK_BODY_KEY).cloned()
+    }
+
+    /// The file with the body of the grid cell at `position` replaced and the offset table
+    /// adjusted. Refused when the old body does not re-encode to the bytes it has.
+    pub fn with_block_body(&self, position: usize, body: &Value) -> Result<Vec<u8>> {
+        let section = self.sections.iter().find(|s| s.key == SECTION_BLOCKS).ok_or_else(|| Error::Preset("no block section".into()))?;
+        let grid = self.entry(section.value.start, BLOCK_GRID_KEY)?;
+        let (count, mut at) = self.container(grid)?;
+        if position >= count {
+            return Err(Error::Preset(format!("the grid has no position {position}")));
+        }
+        for _ in 0..position {
+            at = self.after(at)?;
+        }
+        let start = self.entry(at, BLOCK_BODY_KEY)?;
+        let end = self.after(start)?;
+        let old = self.block_body(position).ok_or_else(|| Error::Preset(format!("no block at position {position}")))?;
+        if encode_value(&old)? != self.bytes[start..end] {
+            return Err(Error::Preset(format!("the block at position {position} cannot be rewritten without changing its encoding")));
+        }
+        let new = encode_value(body)?;
+        let mut bytes = [&self.bytes[..start], &new[..], &self.bytes[end..]].concat();
+        for entry in bytes[MAGIC.len() + TOC_HEADER.len()..MAP_OFFSET].chunks_exact_mut(4) {
+            let offset = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]) as usize;
+            if offset > start {
+                entry.copy_from_slice(&((offset + new.len() - (end - start)) as u32).to_le_bytes());
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// The item count of the map or array at `at`, and where its first item starts.
+    fn container(&self, at: usize) -> Result<(usize, usize)> {
+        let bad = || Error::Preset(format!("no map or array at byte {at}"));
+        let marker = *self.bytes.get(at).ok_or_else(bad)?;
+        let wide = |n: usize| self.bytes.get(at + 1..at + 1 + n).map(|b| b.iter().fold(0, |acc, &x| acc << 8 | usize::from(x))).ok_or_else(bad);
+        match marker {
+            0x80..=0x9f => Ok((usize::from(marker & 0x0f), at + 1)),
+            0xdc | 0xde => Ok((wide(2)?, at + 3)),
+            0xdd | 0xdf => Ok((wide(4)?, at + 5)),
+            _ => Err(bad()),
+        }
+    }
+
+    /// Where the value starting at `at` ends.
+    fn after(&self, at: usize) -> Result<usize> {
+        let mut cur = Cursor::new(&self.bytes[..]);
+        cur.set_position(at as u64);
+        rmpv::decode::read_value(&mut cur)?;
+        Ok(cur.position() as usize)
+    }
+
+    /// Where the value of integer `key` starts in the map at `at`.
+    fn entry(&self, at: usize, key: u64) -> Result<usize> {
+        let (count, mut at) = self.container(at)?;
+        for _ in 0..count {
+            let value = self.after(at)?;
+            if rmpv::decode::read_value(&mut &self.bytes[at..value])?.as_u64() == Some(key) {
+                return Ok(value);
+            }
+            at = self.after(value)?;
+        }
+        Err(Error::Preset(format!("no key {key} in the map")))
+    }
+
     /// The input, output, split and join cells (an empty `Routing` when the grid is missing).
     pub fn routing(&self) -> Routing {
         let grid = self.section(SECTION_BLOCKS).and_then(|s| msg::get(&s, BLOCK_GRID_KEY).cloned());
@@ -331,6 +435,14 @@ mod tests {
             (0x23, Value::from(0x0380_0000u64)),
             (0x25, Value::from("v3.71-32-g1039661\0")),
         ])
+    }
+
+    #[test]
+    fn long_strings_are_encoded_as_str16() {
+        let hash = "a".repeat(64);
+        let out = encode_value(&Value::Array(vec![Value::from(hash.as_str()), Value::from("short")])).unwrap();
+        assert_eq!(out[..4], [0x92, 0xda, 0x00, 0x40]);
+        assert_eq!(out[68], 0xa5);
     }
 
     #[test]
